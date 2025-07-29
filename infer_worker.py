@@ -7,6 +7,7 @@ from utils import send_result
 from pathlib import Path
 from collections import deque
 from collections import defaultdict
+from stats import bump
 
 DUMP_DIR = Path("./debug_faces")
 DUMP_DIR.mkdir(exist_ok=True)
@@ -70,6 +71,7 @@ class GazeWorker:
             asyncio.create_task(
                 send_result(cid, fid, yaw, pitch, blink)    # main.py에 import
             )
+            bump("done")
             self.q.task_done()
 
     def _infer(self, img_bgr, cid=None):

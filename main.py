@@ -11,6 +11,8 @@ from aiortc import (
 from utils import ws_loop
 from infer_worker import GazeWorker
 import logging
+from stats import bump
+from stats import reporter
 
 # ────── logger setup ──────────────────────────────────────────────
 logging.basicConfig(level=logging.INFO)        # 전역 기본 INFO
@@ -38,6 +40,7 @@ class Receiver(VideoStreamTrack):
         self.src, self.cid, self.fid = src, cid, 0
     async def recv(self):
         frame = await self.src.recv()
+        bump("in")
         self.fid += 1
 
         # 최신 frame만 남기고 나머지는 버림
@@ -97,6 +100,7 @@ async def main():
 
     asyncio.create_task(ws_loop())
     asyncio.create_task(GazeWorker(frame_q).run())
+    asyncio.create_task(reporter(1.0, queue=frame_q))
 
 
     while True:

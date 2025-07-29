@@ -1,4 +1,5 @@
 import json, time, websockets, asyncio
+from stats import bump
 
 HUB_WS_URL = "ws://localhost:3001"
 hub_ws = None
@@ -21,3 +22,4 @@ async def send_result(cid, fid, yaw, pitch, blink):
             "blink": blink
         }
         await hub_ws.send(json.dumps(payload))
+        bump("sent")
