@@ -11,7 +11,7 @@ from aiortc import (
 from utils import ws_loop
 from infer_worker import GazeWorker
 import logging
-from stats import bump
+from stats import bump, bump_client
 from stats import reporter
 
 # ────── logger setup ──────────────────────────────────────────────
@@ -41,6 +41,7 @@ class Receiver(VideoStreamTrack):
     async def recv(self):
         frame = await self.src.recv()
         bump("in")
+        bump_client(self.cid)
         self.fid += 1
 
         # 최신 frame만 남기고 나머지는 버림
