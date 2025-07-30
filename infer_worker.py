@@ -45,9 +45,10 @@ FaceDetector.preprocess_image = preprocess_allow_ndarray
 ####실제코드
 
 class GazeWorker:
-    def __init__(self, queue: asyncio.Queue):
-        self.q = queue
+    def __init__(self, buf: deque, cid: str):
         self.device = "cuda"
+        self.buf = buf
+        self.cid = cid
         self.detector = FaceDetector(
             model_path="weights/Alignment_RetinaFace.pth",
             device=self.device)
@@ -68,30 +69,45 @@ class GazeWorker:
         self.blink.eval()
 
 
-        self.prev = defaultdict(lambda: (0.0, 0.0, False))
-        self.fcount = defaultdict(int)
-        self.closed_cnt = defaultdict(int)
+        self.prev = (0.0,0.0, False)
+        self.closed_cnt = 0
+        self.frame_cnt = 0
+        self.last_face = None, None
 
     async def run(self):
         while True:
-            cid, fid, img = await self.q.get()
-            yaw, pitch, blink = self._infer(img, cid)
-            asyncio.create_task(
-                send_result(cid, fid, yaw, pitch, blink)    # main.py에 import
-            )
-            bump("done")
-            self.q.task_done()
+            if self.buf:
+                cid, fid, frame = self.buf.pop()   # 최신 1장
+                img_bgr = frame.to_ndarray(format="bgr24")
+                yaw, pitch, blink = self._infer(img_bgr)
+                asyncio.create_task(
+                    send_result(cid, fid, yaw, pitch, blink)
+                )
+                bump("done")
+            else:
+                await asyncio.sleep(0.001) 
 
-    def _infer(self, img_bgr, cid=None):
+    def _infer(self, img_bgr):
+        self.frame_cnt += 1
         # ---------- 1. 얼굴 검출 ----------
-        face_np, dets = self.detector.get_face(img_bgr)   # dets 꼭 받아둔다
-        if face_np is None or face_np.size == 0:
-            return self.prev[cid]                         # 얼굴 못 찾음 → 이전값
+        if self.frame_cnt % 3 == 0:
+            face_np, dets = self.detector.get_face(img_bgr)
+            if face_np is None:
+                return self.prev
+            self.last_face = (face_np, dets)
+        else:
+            face_np, dets = self.last_face
+            if face_np is None or dets is None:
+                return self.prev
 
         # ---------- 2. 시선 추정 ----------
-        with torch.no_grad():
-            _, gaze, au = self.mtl.predict(face_np)
-        yaw, pitch = gaze[0,0].item(), gaze[0,1].item()
+        if self.frame_cnt % 2 == 0:           # 얼굴 못 찾음 → 이전값
+            with torch.no_grad():
+                _, gaze, _ = self.mtl.predict(face_np)
+            yaw, pitch = gaze[0,0].item(), gaze[0,1].item()
+            self.prev = (yaw, pitch, self.prev[2])  # blink는 이후에 결정됨
+        else:
+            yaw, pitch = self.prev[0], self.prev[1]
 
         # ---------- 3. blink 계산 ----------
         cxR, cyR, cxL, cyL = map(float, dets[0,5:9])
@@ -105,20 +121,20 @@ class GazeWorker:
         l_eye = crop_eye(img_bgr, cxL, cyL)
         r_eye = crop_eye(img_bgr, cxR, cyR)
         if l_eye is None or r_eye is None or l_eye.size == 0 or r_eye.size == 0:
-            return self.prev[cid]
+            return self.prev
         l_eye = cv2.resize(l_eye, (SHAPE, SHAPE), interpolation=cv2.INTER_CUBIC)
         r_eye = cv2.resize(r_eye, (SHAPE, SHAPE), interpolation=cv2.INTER_CUBIC)
         
         def to_tensor_eye(eye_bgr):
             gray = cv2.cvtColor(eye_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
-            return torch.from_numpy(gray).unsqueeze(0).unsqueeze(0)  # (1,1,24,24)
+            return torch.from_numpy(gray).unsqueeze(0).unsqueeze(0).to(self.device)  # (1,1,24,24)
 
 
         # BGR → gray → Tensor(1,1,64,128)
 
         with torch.no_grad():
-            l_out = self.blink(to_tensor_eye(l_eye).to(self.device))
-            r_out = self.blink(to_tensor_eye(r_eye).to(self.device))
+            l_out = self.blink(to_tensor_eye(l_eye))
+            r_out = self.blink(to_tensor_eye(r_eye))
 
         p_closed_l = F.softmax(l_out, 1)[0, 0].item()   # 클래스 0 = Close
         p_closed_r = F.softmax(r_out, 1)[0, 0].item()
@@ -126,10 +142,10 @@ class GazeWorker:
 
         # Debounce: 3 프레임 연속 ‘닫힘’이면 blink 발생
         TH = 0.95
-        cnt = self.closed_cnt[cid] + 1 if p_closed > TH else 0
+        cnt = self.closed_cnt + 1 if p_closed > TH else 0
         blink = (cnt >= 2)          # 이 프레임에서만 True
-        self.closed_cnt[cid] = cnt
+        self.closed_cnt = cnt
 
         # ---------- 4. 상태 저장 & 반환 ----------
-        self.prev[cid] = (yaw, pitch, blink)
-        return self.prev[cid]
+        self.prev = (yaw, pitch, blink)
+        return self.prev
