@@ -104,6 +104,8 @@ class GazeWorker:
 
         l_eye = crop_eye(img_bgr, cxL, cyL)
         r_eye = crop_eye(img_bgr, cxR, cyR)
+        if l_eye is None or r_eye is None or l_eye.size == 0 or r_eye.size == 0:
+            return self.prev[cid]
         l_eye = cv2.resize(l_eye, (SHAPE, SHAPE), interpolation=cv2.INTER_CUBIC)
         r_eye = cv2.resize(r_eye, (SHAPE, SHAPE), interpolation=cv2.INTER_CUBIC)
         
@@ -123,7 +125,7 @@ class GazeWorker:
         p_closed   = min(p_closed_l, p_closed_r)
 
         # Debounce: 3 프레임 연속 ‘닫힘’이면 blink 발생
-        TH = 0.85
+        TH = 0.95
         cnt = self.closed_cnt[cid] + 1 if p_closed > TH else 0
         blink = (cnt >= 2)          # 이 프레임에서만 True
         self.closed_cnt[cid] = cnt
