@@ -2,28 +2,22 @@
 import asyncio, torch, cv2, numpy as np, os, time
 from openface.face_detection  import FaceDetector
 from openface.multitask_model import MultitaskPredictor
-from openface.landmark_detection import LandmarkDetector
+from blinkModel import Model as BlinkNet
+import torch.nn.functional as F
 from utils import send_result
 from pathlib import Path
 from collections import deque
 from collections import defaultdict
 from stats import bump
+from collections import OrderedDict
 
 DUMP_DIR = Path("./debug_faces")
 DUMP_DIR.mkdir(exist_ok=True)
 last_dump = {}              # clientId → timestamp
 dump_keep = deque(maxlen=10) # 최근 50개 파일 경로만 보관
 
-LEFT_EYE   = [60, 64, 61, 62, 66, 67] 
-RIGHT_EYE  = [68, 72, 69, 70, 74, 75]   
+DEBUG = True
 
-def eye_aspect_ratio(lmk, eye_idx):
-    """lmk: (98,2) ndarray, eye_idx: list[6]"""
-    p1, p2, p3, p4, p5, p6 = lmk[eye_idx]
-    A = np.linalg.norm(p3 - p6)          # 위-1 ↔ 아래-1
-    B = np.linalg.norm(p4 - p5)          # 위-2 ↔ 아래-2
-    C = np.linalg.norm(p1 - p2)          # 좌 ↔ 우
-    return (A + B) / (2.0 * C + 1e-6)    # 1e-6 : 0 나누기 방지
 
 def preprocess_allow_ndarray(self, image, resize=True):
     # 1) 이미지 로드 -------------------------------------------------
@@ -53,16 +47,30 @@ FaceDetector.preprocess_image = preprocess_allow_ndarray
 class GazeWorker:
     def __init__(self, queue: asyncio.Queue):
         self.q = queue
-        device = "cuda"
+        self.device = "cuda"
         self.detector = FaceDetector(
             model_path="weights/Alignment_RetinaFace.pth",
-            device=device)
+            device=self.device)
         self.mtl = MultitaskPredictor(
             model_path="weights/MTL_backbone.pth",
-            device=device)
+            device=self.device)
         torch.backends.cudnn.benchmark = True  # 가변 해상도 최적화
+        self.blink = BlinkNet(num_classes=2).to(self.device)
+        raw = torch.load('weights/blink.t7', map_location=self.device)
+        for key in ['state_dict', 'net', 'model', 'weights']:
+            if key in raw:
+                raw = raw[key]
+        clean = OrderedDict()
+        for k, v in raw.items():
+            name = k[7:] if k.startswith('module.') else k
+            clean[name] = v
+        self.blink.load_state_dict(clean, strict=True)
+        self.blink.eval()
+
+
         self.prev = defaultdict(lambda: (0.0, 0.0, False))
         self.fcount = defaultdict(int)
+        self.closed_cnt = defaultdict(int)
 
     async def run(self):
         while True:
@@ -85,10 +93,40 @@ class GazeWorker:
             _, gaze, au = self.mtl.predict(face_np)
         yaw, pitch = gaze[0,0].item(), gaze[0,1].item()
 
-        # ---------- 3. blink 계산(2프레임마다) ----------
-        val = au[0, 7].item()*1000
-        blink = bool(val < 0.3)
+        # ---------- 3. blink 계산 ----------
+        cxR, cyR, cxL, cyL = map(float, dets[0,5:9])
+        eye_dist = np.hypot(cxR-cxL, cyR-cyL)
+        SHAPE = 24
+        S = int(0.5 * eye_dist)        # 각 눈 패치 한 변(대략)
 
+        def crop_eye(img, cx, cy):
+            return cv2.getRectSubPix(img, (S, S), (cx, cy))
+
+        l_eye = crop_eye(img_bgr, cxL, cyL)
+        r_eye = crop_eye(img_bgr, cxR, cyR)
+        l_eye = cv2.resize(l_eye, (SHAPE, SHAPE), interpolation=cv2.INTER_CUBIC)
+        r_eye = cv2.resize(r_eye, (SHAPE, SHAPE), interpolation=cv2.INTER_CUBIC)
+        
+        def to_tensor_eye(eye_bgr):
+            gray = cv2.cvtColor(eye_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
+            return torch.from_numpy(gray).unsqueeze(0).unsqueeze(0)  # (1,1,24,24)
+
+
+        # BGR → gray → Tensor(1,1,64,128)
+
+        with torch.no_grad():
+            l_out = self.blink(to_tensor_eye(l_eye).to(self.device))
+            r_out = self.blink(to_tensor_eye(r_eye).to(self.device))
+
+        p_closed_l = F.softmax(l_out, 1)[0, 0].item()   # 클래스 0 = Close
+        p_closed_r = F.softmax(r_out, 1)[0, 0].item()
+        p_closed   = min(p_closed_l, p_closed_r)
+
+        # Debounce: 3 프레임 연속 ‘닫힘’이면 blink 발생
+        TH = 0.85
+        cnt = self.closed_cnt[cid] + 1 if p_closed > TH else 0
+        blink = (cnt >= 2)          # 이 프레임에서만 True
+        self.closed_cnt[cid] = cnt
 
         # ---------- 4. 상태 저장 & 반환 ----------
         self.prev[cid] = (yaw, pitch, blink)
