@@ -101,7 +101,7 @@ class GazeWorker:
                 return self.prev
 
         # ---------- 2. 시선 추정 ----------
-        if self.frame_cnt % 2 == 0:           # 얼굴 못 찾음 → 이전값
+        if self.frame_cnt % 3 == 0:           # 얼굴 못 찾음 → 이전값
             with torch.no_grad():
                 _, gaze, _ = self.mtl.predict(face_np)
             yaw, pitch = gaze[0,0].item(), gaze[0,1].item()
@@ -141,7 +141,7 @@ class GazeWorker:
         p_closed   = min(p_closed_l, p_closed_r)
 
         # Debounce: 3 프레임 연속 ‘닫힘’이면 blink 발생
-        TH = 0.95
+        TH = 0.85
         cnt = self.closed_cnt + 1 if p_closed > TH else 0
         blink = (cnt >= 2)          # 이 프레임에서만 True
         self.closed_cnt = cnt
