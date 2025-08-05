@@ -93,6 +93,7 @@ class GazeWorker:
         if self.frame_cnt % 3 == 0:
             face_np, dets = self.detector.get_face(img_bgr)
             if face_np is None:
+                face_np, dets = self.last_face
                 return self.prev
             self.last_face = (face_np, dets)
         else:
